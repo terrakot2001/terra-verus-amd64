@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.4
+- Strip ANSI terminal sequences before parsing accepted-share speed reports.
+- Retry a missing PSU reading once when CPU is below 78°C and configured pump guard is healthy; no stale required temperatures.
+- Distinguish sensor loss from critical heat: after 30 s cool healthy readings, preserve prior thermal caps and use normal ramp. Critical heat still requires slow thermal recovery.
+- Read-only IT8688E SIV 60050607 fan, motherboard VRM and PCH telemetry; opt-in pump RPM guard, disabled by default.
+- Parse valid sensor JSON even when an unrelated sensor reports a nonzero exit; count PSU retries.
+
 ## 0.8.3
 - CPU soft reduction at 78°C; hard cap 82°C and stop 85°C unchanged.
 - Require 120 s of continuous cool samples before restoring a thermal cap; repeated CPU retries back off to 600 s.

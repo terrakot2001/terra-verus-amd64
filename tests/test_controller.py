@@ -48,7 +48,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(t.limit(1, 73, 50, 0)[0], 0)
         for now in range(2, 32, 2):
             self.assertEqual(t.limit(now, 72, 60, 0)[0], 0)
-        self.assertEqual(t.limit(32, 72, 60, 0)[0], 2)
+        self.assertEqual(t.limit(32, 72, 60, 0)[0], 8)
 
     def test_config(self):
         with tempfile.TemporaryDirectory() as d:
@@ -204,6 +204,96 @@ def launch(n):
         h.feed('rejected: 3/4 (diff 1), 99 MH/s no!', 22)
         self.assertIn('19.42 MH/s', h.status(22))
         self.assertEqual(h.status(141), 'hashrate=n/a')
+
+
+    def test_colored_hash_reports(self):
+        h = c.HashStats(0)
+        h.feed('[2026-12-17 21:36:17] \x1b[32maccepted:\x1b[0m 2/2 (diff 665580035.493), \x1b[1;36m9657.68 kH/s\x1b[0m \x1b[32myes!\x1b[0m', 39)
+        h.feed('accepted: 4/4 (diff 4612463.059), 14.19 MH/s \x1b[32myes!\x1b[0m', 68)
+        h.feed('accepted: 4/5 (diff 1), 99 MH/s \x1b[31mboo!\x1b[0m', 69)
+        self.assertIn('11.92 MH/s (n=2', h.status(70))
+
+    def test_psu_retry(self):
+        first = dict(cpu=67.2, vrm=None, case=None, watts=None, rpm=None)
+        second = dict(cpu=65.0, vrm=31.2, case=22.2, watts=114, rpm=1504)
+        with patch('controller.read_telemetry_once', side_effect=[first, dict(second)]) as read:
+            m = c.read_telemetry()
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(m['cpu'], 67.2)
+            self.assertEqual(m['vrm'], 31.2)
+            self.assertEqual(m['psu_read_retry'], 'OK')
+            self.assertEqual(c.Thermal().limit(0, m['cpu'], m['vrm'], 8)[0], 8)
+        with patch('controller.read_telemetry_once', side_effect=[first, dict(first)]) as read:
+            m = c.read_telemetry()
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(m['psu_read_retry'], 'FAILED')
+            self.assertEqual(c.Thermal().limit(0, m['cpu'], m['vrm'], 8)[0], 0)
+        with patch('controller.read_telemetry_once', return_value=dict(first, cpu=85)) as read:
+            self.assertEqual(c.read_telemetry()['cpu'], 85)
+            self.assertEqual(read.call_count, 1)
+        with patch('controller.read_telemetry_once', side_effect=[first, dict(second, cpu=None)]):
+            self.assertIsNone(c.read_telemetry()['cpu'])
+
+    def test_partial_json_nonzero(self):
+        from subprocess import CompletedProcess
+        data = {'k10temp-pci-00c3': {'Tctl': {'temp1_input': 67.2}}}
+        with patch('controller.subprocess.run', return_value=CompletedProcess([], 1, json.dumps(data))):
+            self.assertEqual(c.read_telemetry_once()['cpu'], 67.2)
+
+    def test_sensor_fault_retains_thermal_caps(self):
+        t = c.Thermal()
+        self.assertEqual(t.limit(0, 78, 32, 8)[0], 6)
+        self.assertEqual(t.limit(2, 67, None, 6)[0], 0)
+        for now in range(4, 34, 2):
+            self.assertEqual(t.limit(now, 65, 32, 0)[0], 0)
+        self.assertEqual(t.limit(34, 65, 32, 0)[0], 6)
+        r = c.Ramp()
+        self.assertEqual(r.select(34, 0, 8, 6), 2)
+
+    def test_critical_reading_with_missing_other_sensor(self):
+        for cpu, psu in [(85, None), (None, 65)]:
+            t = c.Thermal()
+            self.assertEqual(t.limit(0, cpu, psu, 8)[0], 0)
+            self.assertTrue(t.latched)
+            for now in range(2, 32, 2):
+                self.assertEqual(t.limit(now, 65, 32, 0)[0], 0)
+            self.assertEqual(t.limit(32, 65, 32, 0)[0], 2)
+
+    def test_board_and_pump(self):
+        chip = 'it8688_60050607-isa-0a40'
+        data = {chip: {'CPU_FAN': {'fan1_input': 4720},
+                       'fan2': {'fan2_input': 685}, 'fan4': {'fan4_input': 0},
+                       'CPU_OPT': {'fan5_input': 1245},
+                       'VRM MOS': {'temp5_input': 42}, 'temp6': {'temp6_input': 40}}}
+        m = c.parse_telemetry(data)
+        self.assertEqual(m['board']['fans']['1'], 4720)
+        self.assertEqual(m['board']['fans']['4'], 0)
+        self.assertIsNone(m['board']['fans']['3'])
+        self.assertEqual(m['board']['temps']['vrm_board'], 42)
+        self.assertIn('CPU_FAN=4720rpm', c.format_telemetry(m))
+        self.assertTrue(c.pump_ok(m, None))
+        self.assertTrue(c.pump_ok(m, {'channel': 1, 'min_rpm': 1000}))
+        self.assertFalse(c.pump_ok(m, {'channel': 4, 'min_rpm': 1000}))
+        self.assertFalse(c.pump_ok({}, {'channel': 1, 'min_rpm': 1000}))
+        self.assertNotIn('board', c.parse_telemetry({'it8688-other': data[chip]}))
+        self.assertNotIn('board', c.parse_telemetry(dict(data, **{'it8688_60050607-isa-0a50': data[chip]})))
+        t = c.Thermal()
+        self.assertEqual(t.limit(0, 65, 32, 8, False)[0], 0)
+        for now in range(2, 32, 2):
+            self.assertEqual(t.limit(now, 65, 32, 0, True)[0], 0)
+        self.assertEqual(t.limit(32, 65, 32, 0, True)[0], 8)
+
+    def test_pump_guard_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'config.json'
+            cfg = {'miner': '/tmp/ccminer', 'pool': 'stratum+tcp://example.org:9999', 'worker': 'test.worker'}
+            for guard in (None, {'channel': 1, 'min_rpm': 1000}):
+                p.write_text(json.dumps(dict(cfg, pump_guard=guard)))
+                self.assertEqual(c.load_config(p)['pump_guard'], guard)
+            for guard in (True, {}, {'channel': 0, 'min_rpm': 1000}, {'channel': True, 'min_rpm': 1000}, {'channel': 1, 'min_rpm': 0}):
+                p.write_text(json.dumps(dict(cfg, pump_guard=guard)))
+                with self.assertRaises(ValueError):
+                    c.load_config(p)
 
 
 if __name__ == '__main__':

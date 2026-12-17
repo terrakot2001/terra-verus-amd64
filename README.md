@@ -1,4 +1,4 @@
-# Terra Verus AMD64 — v0.8.3
+# Terra Verus AMD64 — v0.8.4
 
 Adaptive Verus CPU mining controller for Linux desktops, designed for AMD Ryzen 9 5950X (two eight-core L3 domains) and Corsair HX1000i PSU telemetry. The separate ARM64 project is [verus-arm-installer](https://github.com/terrakot2001/verus-arm-installer).
 
@@ -51,7 +51,9 @@ The status command reads sensors only; it does not start mining and needs no wal
 | CPU Tctl | >=78°C, step every 10 s | >=82°C | >=85°C | <=72°C |
 | PSU VRM | — | >=62°C | >=65°C | <=60°C |
 
-Thermal cap recovery requires 120 seconds of continuous cool readings (CPU <=72°C, VRM <=60°C respectively); CPU failed retries back off up to 600 s. Hard stop or missing required sensors require 30 seconds of continuous cool valid readings before restarting at two threads. Missing foreground-load measurements for 12 seconds stop mining. Status includes a mean of reported accepted-share local speeds over the last 120 seconds (first 10 seconds after each launch excluded), not pool-side effective speed, plus successful restarts in the current controller session. No samples means n/a.
+Thermal cap recovery requires 120 seconds of continuous cool readings (CPU <=72°C, VRM <=60°C respectively); CPU failed retries back off up to 600 s. Hard stop or missing required sensors require 30 seconds of continuous cool valid readings before restarting at two threads. A missing PSU reading gets one immediate retry if CPU is below 78°C and an enabled pump guard is healthy; if retry fails, mining stops. No stale required sensor values are substituted. Recovery from sensor loss preserves previous thermal caps rather than imposing new thermal caps, while critical temperature retains the slow recovery. Missing foreground-load measurements for 12 seconds stop mining. Status includes a mean of reported accepted-share local speeds over the last 120 seconds (first 10 seconds after each launch excluded), not pool-side effective speed, plus successful restarts in the current controller session. No samples means n/a.
+
+Optional read-only motherboard monitoring: exact Gigabyte SIV 60050607 IT8688E mapping (CPU_FAN, SYS_FAN1/2/3, CPU_OPT; motherboard VRM and PCH). Unrecognized/ambiguous boards are not guessed. `pump_guard` is disabled by default (null or absent). Only after physically confirming the pump channel and its normal minimum RPM, set `"pump_guard": {"channel": 1, "min_rpm": 1000}` in the private config as an example (not a universal safe threshold); restart the service. Missing or below-threshold configured RPM stops mining immediately; recovery requires 30 s of cool valid healthy readings. RPM is not proof of coolant flow. The controller does not change PWM, pump speed or BIOS settings. Mapping: [upstream IT87 SIV configuration](https://github.com/frankcrawford/it87/blob/master/Sensors%20configs/Gigabyte/configs/gigabyte-it87-amd.conf).
 
 One logical thread per physical core in one L3 domain; 2/4/6/8-thread ramp and own-miner CPU accounting. Steam/Proton/Wine and NVIDIA activity are advisory. Idle scheduling helps preserve desktop responsiveness; no guarantee of zero FPS impact.
 

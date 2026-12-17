@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Terra Verus AMD64 v0.8.3 — user service, Ryzen 5950X."""
+"""Terra Verus AMD64 v0.8.4 — user service, Ryzen 5950X."""
 import argparse
 import json
 import math
@@ -14,7 +14,7 @@ import threading
 from collections import deque
 from pathlib import Path
 
-VERSION = '0.8.3'
+VERSION = '0.8.4'
 BASE = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get('TERRA_CONFIG', str(BASE / 'config.json')))
 
@@ -38,6 +38,11 @@ def load_config(path=CONFIG):
     if cpus != 'auto' and (not isinstance(cpus, list) or len(cpus) != 8 or any(type(c) is not int or c < 0 for c in cpus) or len(set(cpus)) != 8):
         raise ValueError('cpus must be auto or eight distinct logical CPU IDs')
     cfg['cpus'] = cpus
+    guard = cfg.get('pump_guard')
+    if guard is not None and (not isinstance(guard, dict) or set(guard) != {'channel', 'min_rpm'} or
+            type(guard['channel']) is not int or not 1 <= guard['channel'] <= 5 or
+            type(guard['min_rpm']) is not int or not 100 <= guard['min_rpm'] <= 10000):
+        raise ValueError('pump_guard must be null or {channel: 1..5, min_rpm: 100..10000}')
     cfg['miner'] = str((BASE / cfg['miner']).resolve())
     return cfg
 
@@ -123,6 +128,46 @@ def metric_value(readings, pattern):
     return max(vals, default=None)
 
 
+BOARD_PREFIX = 'it8688_60050607-'
+BOARD_FANS = ('CPU_FAN', 'SYS_FAN1', 'SYS_FAN2', 'SYS_FAN3', 'CPU_OPT')
+BOARD_TEMPS = {1: 'system1', 2: 'system2', 3: 'cpu_board', 4: 'pcie', 5: 'vrm_board', 6: 'pch'}
+
+
+def parse_board(data):
+    # Mapping is specific to Gigabyte SIV 60050607, not generic IT87 chips.
+    boards = [(chip, values) for chip, values in data.items()
+              if chip.startswith(BOARD_PREFIX) and isinstance(values, dict)]
+    if len(boards) != 1:
+        return None
+    chip, values = boards[0]
+    flat = {}
+    for readings in values.values():
+        if isinstance(readings, dict):
+            for key, value in readings.items():
+                flat.setdefault(key, []).append(value)
+    def metric(key, scale=1):
+        vals = flat.get(key, [])
+        if len(vals) != 1:
+            return None
+        value = vals[0]
+        if type(value) not in (int, float) or not math.isfinite(value):
+            return None
+        if key.startswith('temp'):
+            return value if 0 < value < 150 else None
+        return value * scale if value >= 0 else None
+    return dict(chip=chip,
+                fans={str(i): metric(f'fan{i}_input') for i in range(1, 6)},
+                temps={name: metric(f'temp{i}_input') for i, name in BOARD_TEMPS.items()})
+
+
+def pump_ok(telemetry, guard):
+    if guard is None:
+        return True
+    board = telemetry.get('board')
+    rpm = board['fans'].get(str(guard['channel'])) if board else None
+    return rpm is not None and rpm >= guard['min_rpm']
+
+
 def parse_telemetry(data):
     metrics = {k: [] for k in ('cpu', 'vrm', 'case', 'watts', 'rpm')}
     if not isinstance(data, dict):
@@ -148,8 +193,12 @@ def parse_telemetry(data):
                 metrics[key].append(value)
     # Temperature uses the hottest matching reading. Optional watt/fan
     # readings are unavailable if more than one device reports them.
-    return {k: (None if k in ('watts', 'rpm') and len(v) != 1
-                else max(v, default=None)) for k, v in metrics.items()}
+    result = {k: (None if k in ('watts', 'rpm') and len(v) != 1
+                  else max(v, default=None)) for k, v in metrics.items()}
+    board = parse_board(data)
+    if board is not None:
+        result['board'] = board
+    return result
 
 
 def parse_temperatures(data):
@@ -157,12 +206,28 @@ def parse_temperatures(data):
     return m['cpu'], m['vrm']
 
 
-def read_telemetry():
+def read_telemetry_once():
     try:
-        return parse_telemetry(json.loads(subprocess.check_output(
-            ['sensors', '-j'], text=True, timeout=1.5, stderr=subprocess.DEVNULL)))
+        # Nonzero status can come from an unrelated sensor; only parse valid JSON.
+        result = subprocess.run(['sensors', '-j'], text=True, timeout=1.5,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        return parse_telemetry(json.loads(result.stdout))
     except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
         return parse_telemetry({})
+
+
+def read_telemetry(guard=None):
+    first = read_telemetry_once()
+    # Do not delay a CPU over-temperature or known pump failure. Only retry
+    # a missing PSU reading when the CPU reading is valid and below soft cap.
+    if first['vrm'] is not None or first['cpu'] is None or first['cpu'] >= 78 or not pump_ok(first, guard):
+        return first
+    second = read_telemetry_once()
+    if second['cpu'] is not None:
+        second['cpu'] = max(first['cpu'], second['cpu'])
+    second['psu_read_retry'] = 'OK' if second['vrm'] is not None else 'FAILED'
+    # No cached sensor values are substituted for missing required readings.
+    return second
 
 
 def temperatures():
@@ -174,11 +239,24 @@ def format_telemetry(m):
     def fmt(key, unit, decimals):
         v = m.get(key)
         return 'n/a' if v is None else f'{v:.{decimals}f} {unit}'
-    return ('CPU Tctl=' + fmt('cpu', '°C', 1) +
+    result = ('CPU Tctl=' + fmt('cpu', '°C', 1) +
             ' | PSU VRM=' + fmt('vrm', '°C', 1) +
             ' | PSU case=' + fmt('case', '°C', 1) +
             ' | PSU DC=' + fmt('watts', 'W', 0) +
             ' | PSU fan=' + fmt('rpm', 'RPM', 0))
+    board = m.get('board')
+    if board:
+        def board_fmt(value, unit):
+            return 'n/a' if value is None else f'{value:.0f}{unit}'
+        result += ' | MB ' + ' '.join(f'{name}={board_fmt(board["fans"][str(i)], "rpm")}'
+                                      for i, name in enumerate(BOARD_FANS, 1))
+        result += ' | MB ' + ' '.join(f'{name}={board_fmt(board["temps"][name], "°C")}'
+                                      for name in ('vrm_board', 'pch'))
+    else:
+        result += ' | MB=n/a'
+    if 'psu_read_retry' in m:
+        result += ' | PSU ponowienie=' + m['psu_read_retry']
+    return result
 
 
 def cpu_snapshot(cpus):
@@ -354,18 +432,26 @@ class Thermal:
         self.last_cpu = now
         self.cpu_cool = self.full_since = None
 
-    def limit(self, now, cpu, psu, current):
+    def limit(self, now, cpu, psu, current, pump_healthy=True):
         if self.last_sample is not None and not 0 <= now - self.last_sample <= MAX_SAMPLE_GAP:
             self.reset_cool()
         self.last_sample = now
-        valid = all(type(x) in (float, int) and math.isfinite(x) and 0 < x < 150
-                    for x in (cpu, psu))
-        if not valid:
+        def valid(x):
+            return type(x) in (float, int) and math.isfinite(x) and 0 < x < 150
+        cpu_valid, psu_valid = valid(cpu), valid(psu)
+        # A critical reading must latch even if the other sensor is missing.
+        if (cpu_valid and cpu >= 85) or (psu_valid and psu >= 65):
+            self.latched = True
+        if cpu_valid and cpu >= 82:
+            self.cpu_reduce(now, 2, current)
+        elif cpu_valid and cpu >= 78 and now - self.last_cpu >= RAMP:
+            self.cpu_reduce(now, max(2, min(self.cpu_cap, max(2, current)) - 2), current)
+        if psu_valid and psu >= 62:
+            self.psu_cap, self.psu_cool = 2, None
+        if not cpu_valid or not psu_valid or not pump_healthy:
             self.sensor_fault = True
             self.reset_cool()
-            return 0, 'brak odczytu czujnika'
-        if cpu >= 85 or psu >= 65:
-            self.latched = True
+            return 0, 'brak odczytu czujnika' if not cpu_valid or not psu_valid else 'awaria/brak odczytu pompy'
         if self.latched or self.sensor_fault:
             self.cpu_cool = self.psu_cool = self.full_since = None
             if cpu > 72 or psu > 60:
@@ -375,18 +461,19 @@ class Thermal:
                 self.fault_cool = now
             if now - self.fault_cool < FAULT_COOL:
                 return 0, 'stabilizacja po blokadzie'
+            hard = self.latched
             self.latched = self.sensor_fault = False
-            self.cpu_cap = self.psu_cap = 2
-            self.last_cpu = now
-            self.cpu_probe = None
             self.fault_cool = None
-            return 2, 'powrot po blokadzie'
-        if cpu >= 82:
-            self.cpu_reduce(now, 2, current)
-        elif cpu >= 78:
+            if hard:
+                self.cpu_cap = self.psu_cap = 2
+                self.last_cpu = now
+                self.cpu_probe = None
+                return 2, 'powrot po blokadzie termicznej'
+            # Preserve existing thermal restrictions; Ramp starts at two
+            # threads and restores capacity gradually, not all at once.
+            return min(self.cpu_cap, self.psu_cap), 'powrot po awarii czujnika'
+        if cpu >= 78:
             self.cpu_cool = self.full_since = None
-            if now - self.last_cpu >= RAMP:
-                self.cpu_reduce(now, max(2, min(self.cpu_cap, max(2, current)) - 2), current)
         elif cpu <= 72 and self.cpu_cap < 8:
             if self.cpu_cool is None:
                 self.cpu_cool = now
@@ -480,8 +567,13 @@ class HashStats:
         self.samples = deque(maxlen=256)
         self.lock = threading.Lock()
 
+    ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+    @classmethod
+    def clean(cls, line):
+        return cls.ANSI.sub('', line)
+
     def feed(self, line, now):
-        match = self.REPORT.search(line)
+        match = self.REPORT.search(self.clean(line))
         if match and now - self.started >= 10:
             scale = {'h/s': 1e-6, 'kh/s': 1e-3, 'mh/s': 1, 'gh/s': 1000}
             value = float(match[1]) * scale[match[2].lower()]
@@ -503,7 +595,7 @@ class HashStats:
             with stream:
                 for line in stream:
                     self.feed(line, time.monotonic())
-                    print(line.rstrip('\r\n'), flush=True)
+                    print(self.clean(line).rstrip('\r\n'), flush=True)
         except (OSError, ValueError):
             log('odczyt wyjscia ccminer zakonczony')
 
@@ -594,10 +686,12 @@ def preflight(cfg):
         if not shutil.which(command):
             raise RuntimeError(f'Brak polecenia {command}')
     cpu_snapshot(cpus)
-    telemetry = read_telemetry()
+    telemetry = read_telemetry(cfg.get('pump_guard'))
     cpu, psu = telemetry['cpu'], telemetry['vrm']
     if cpu is None or psu is None:
         raise RuntimeError(f'Brak czujnika CPU/PSU: CPU={cpu}, VRM={psu}')
+    if not pump_ok(telemetry, cfg.get('pump_guard')):
+        raise RuntimeError('Pump guard: missing or low RPM; verify configured channel')
     log(f'CHECK OK: CPU={list(primary)}; SMT={sorted(cpus)}; {format_telemetry(telemetry)}')
     return primary, cpus
 
@@ -611,14 +705,20 @@ def run(cfg):
     smooth = None
     last_log = -1e9
     invalid_since = None
+    psu_retries = 0
+    guard = cfg.get('pump_guard')
     log(f'start; CPU={list(primary)}, uwzgledniane SMT={sorted(cpus)}')
     try:
         while not STOP:
+            cycle_start = time.monotonic()
+            miner.poll(cycle_start)
+            telemetry = read_telemetry(guard)
             now = time.monotonic()
-            miner.poll(now)
-            telemetry = read_telemetry()
             cpu, psu = telemetry['cpu'], telemetry['vrm']
-            cap, reason = thermal.limit(now, cpu, psu, miner.count)
+            cap, reason = thermal.limit(now, cpu, psu, miner.count, pump_ok(telemetry, guard))
+            if 'psu_read_retry' in telemetry:
+                psu_retries += 1
+                log(f'PSU ponowny odczyt: {telemetry["psu_read_retry"]}; licznik={psu_retries}')
             # Apply critical thermal changes BEFORE optional GPU/process scanning.
             if cap < miner.count:
                 old = miner.count
@@ -658,9 +758,9 @@ def run(cfg):
                     log('stop: brak wiarygodnego pomiaru obcego CPU')
             if now - last_log >= 20:
                 e = 'n/a' if ext is None else f'{ext:.2f}'
-                log(f'status: rdzenie={miner.count}/8; obce CPU={e}; gra/GPU={gaming}; {format_telemetry(telemetry)}; limit={cap}; {reason}; {thermal.status(now)}; {miner.status(now)}')
+                log(f'status: rdzenie={miner.count}/8; obce CPU={e}; gra/GPU={gaming}; {format_telemetry(telemetry)}; limit={cap}; {reason}; {thermal.status(now)}; {miner.status(now)}; PSU retries={psu_retries}; pump_guard={"on" if guard else "off"}')
                 last_log = now
-            deadline = now + INTERVAL
+            deadline = cycle_start + INTERVAL
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
     finally:
