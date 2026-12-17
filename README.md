@@ -1,4 +1,4 @@
-# Terra Verus AMD64 — v0.8.2
+# Terra Verus AMD64 — v0.8.3
 
 Adaptive Verus CPU mining controller for Linux desktops, designed for AMD Ryzen 9 5950X (two eight-core L3 domains) and Corsair HX1000i PSU telemetry. The separate ARM64 project is [verus-arm-installer](https://github.com/terrakot2001/verus-arm-installer).
 
@@ -48,8 +48,10 @@ The status command reads sensors only; it does not start mining and needs no wal
 
 | Sensor | Reduce | Cap at two | Stop | Recovery |
 | --- | --- | --- | --- | --- |
-| CPU Tctl | >=75°C, step every 10 s | >=82°C | >=85°C | <=72°C |
+| CPU Tctl | >=78°C, step every 10 s | >=82°C | >=85°C | <=72°C |
 | PSU VRM | — | >=62°C | >=65°C | <=60°C |
+
+Thermal cap recovery requires 120 seconds of continuous cool readings (CPU <=72°C, VRM <=60°C respectively); CPU failed retries back off up to 600 s. Hard stop or missing required sensors require 30 seconds of continuous cool valid readings before restarting at two threads. Missing foreground-load measurements for 12 seconds stop mining. Status includes a mean of reported accepted-share local speeds over the last 120 seconds (first 10 seconds after each launch excluded), not pool-side effective speed, plus successful restarts in the current controller session. No samples means n/a.
 
 One logical thread per physical core in one L3 domain; 2/4/6/8-thread ramp and own-miner CPU accounting. Steam/Proton/Wine and NVIDIA activity are advisory. Idle scheduling helps preserve desktop responsiveness; no guarantee of zero FPS impact.
 

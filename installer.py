@@ -432,7 +432,7 @@ def main():
             if was_active:
                 system('start', UNIT, check=False)
             raise
-        print('Installed v0.8.2. Existing service enable state preserved; use --rollback to restore.')
+        print('Installed v0.8.3. Existing service enable state preserved; use --rollback to restore.')
         if not loaded and not args.start:
             print(f'To opt in: systemctl --user enable --now {UNIT}')
 

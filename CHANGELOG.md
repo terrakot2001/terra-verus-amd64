@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.3
+- CPU soft reduction at 78°C; hard cap 82°C and stop 85°C unchanged.
+- Require 120 s of continuous cool samples before restoring a thermal cap; repeated CPU retries back off to 600 s.
+- 30 s cooldown after critical temperature or sensor loss; missing load measurement stops mining after 12 s.
+- Recent accepted-share local speed mean, startup samples excluded; session restart counter and TERM fallback.
+
 ## 0.8.2
 - Full read-only CPU/PSU telemetry including case temperature, output power and fan RPM.
 - Standalone --status command.

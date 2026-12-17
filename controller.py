@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Terra Verus AMD64 v0.8.2 — user service, Ryzen 5950X."""
+"""Terra Verus AMD64 v0.8.3 — user service, Ryzen 5950X."""
 import argparse
 import json
 import math
@@ -10,9 +10,11 @@ import shutil
 from urllib.parse import urlsplit
 import subprocess
 import time
+import threading
+from collections import deque
 from pathlib import Path
 
-VERSION = '0.8.2'
+VERSION = '0.8.3'
 BASE = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get('TERRA_CONFIG', str(BASE / 'config.json')))
 
@@ -43,6 +45,11 @@ def load_config(path=CONFIG):
 LEVELS = (0, 2, 4, 6, 8)
 INTERVAL = 2.0
 RAMP = 10.0
+THERMAL_RETRY = 120.0
+MAX_THERMAL_RETRY = 600.0
+FAULT_COOL = 30.0
+MAX_SAMPLE_GAP = 6.0
+LOAD_FAULT = 12.0
 STOP = False
 HZ = os.sysconf('SC_CLK_TCK')
 
@@ -320,46 +327,104 @@ class Workload:
 
 
 class Thermal:
+    """Hard protection is immediate; upward caps require continuous cool samples."""
     def __init__(self):
         self.cpu_cap = 8
         self.psu_cap = 8
         self.last_cpu = -1e9
-        self.last_psu = -1e9
+        self.cpu_cool = self.psu_cool = self.fault_cool = None
+        self.last_sample = None
+        self.cpu_retry = THERMAL_RETRY
+        self.cpu_probe = None
+        self.full_since = None
         self.latched = False
         self.sensor_fault = False
 
+    def reset_cool(self):
+        self.cpu_cool = self.psu_cool = self.fault_cool = None
+        self.full_since = None
+
+    def cpu_reduce(self, now, cap, current):
+        if cap < self.cpu_cap:
+            # Back off only when a recently restored level actually ran.
+            if self.cpu_probe is not None and current >= self.cpu_probe[1] and now - self.cpu_probe[0] <= 300:
+                self.cpu_retry = min(MAX_THERMAL_RETRY, 2 * self.cpu_retry)
+            self.cpu_probe = None
+            self.cpu_cap = cap
+        self.last_cpu = now
+        self.cpu_cool = self.full_since = None
+
     def limit(self, now, cpu, psu, current):
-        if cpu is None or psu is None:
+        if self.last_sample is not None and not 0 <= now - self.last_sample <= MAX_SAMPLE_GAP:
+            self.reset_cool()
+        self.last_sample = now
+        valid = all(type(x) in (float, int) and math.isfinite(x) and 0 < x < 150
+                    for x in (cpu, psu))
+        if not valid:
             self.sensor_fault = True
+            self.reset_cool()
             return 0, 'brak odczytu czujnika'
-        if self.sensor_fault:
-            if cpu > 72 or psu > 60:
-                return 0, 'oczekiwanie na schlodzenie po utracie czujnika'
-            self.sensor_fault = False
-            self.cpu_cap = self.psu_cap = 2
-            self.last_cpu = self.last_psu = now
         if cpu >= 85 or psu >= 65:
             self.latched = True
-        if self.latched:
+        if self.latched or self.sensor_fault:
+            self.cpu_cool = self.psu_cool = self.full_since = None
             if cpu > 72 or psu > 60:
-                return 0, 'blokada termiczna'
-            self.latched = False
+                self.fault_cool = None
+                return 0, 'blokada termiczna/czujnika'
+            if self.fault_cool is None:
+                self.fault_cool = now
+            if now - self.fault_cool < FAULT_COOL:
+                return 0, 'stabilizacja po blokadzie'
+            self.latched = self.sensor_fault = False
             self.cpu_cap = self.psu_cap = 2
-            self.last_cpu = self.last_psu = now
+            self.last_cpu = now
+            self.cpu_probe = None
+            self.fault_cool = None
+            return 2, 'powrot po blokadzie'
         if cpu >= 82:
-            self.cpu_cap, self.last_cpu = 2, now
-        elif cpu >= 75 and now - self.last_cpu >= RAMP:
-            self.cpu_cap = max(2, min(self.cpu_cap, max(2, current)) - 2)
-            self.last_cpu = now
-        elif cpu <= 72 and self.cpu_cap < 8 and now - self.last_cpu >= RAMP:
-            self.cpu_cap = min(8, self.cpu_cap + 2)
-            self.last_cpu = now
+            self.cpu_reduce(now, 2, current)
+        elif cpu >= 78:
+            self.cpu_cool = self.full_since = None
+            if now - self.last_cpu >= RAMP:
+                self.cpu_reduce(now, max(2, min(self.cpu_cap, max(2, current)) - 2), current)
+        elif cpu <= 72 and self.cpu_cap < 8:
+            if self.cpu_cool is None:
+                self.cpu_cool = now
+            if now - self.cpu_cool >= self.cpu_retry:
+                self.cpu_cap = min(8, self.cpu_cap + 2)
+                self.cpu_probe = (now, self.cpu_cap)
+                self.cpu_cool = None
+        else:
+            self.cpu_cool = None
         if psu >= 62:
-            self.psu_cap, self.last_psu = 2, now
-        elif psu <= 60 and self.psu_cap < 8 and now - self.last_psu >= RAMP:
-            self.psu_cap = min(8, self.psu_cap + 2)
-            self.last_psu = now
-        return min(self.cpu_cap, self.psu_cap), 'temperatura'
+            self.psu_cap = 2
+            self.psu_cool = None
+        elif psu <= 60 and self.psu_cap < 8:
+            if self.psu_cool is None:
+                self.psu_cool = now
+            if now - self.psu_cool >= THERMAL_RETRY:
+                self.psu_cap = min(8, self.psu_cap + 2)
+                self.psu_cool = None
+        else:
+            self.psu_cool = None
+        if current == self.cpu_cap == self.psu_cap == 8 and cpu < 78:
+            if self.full_since is None:
+                self.full_since = now
+            if now - self.full_since >= 600:
+                self.cpu_retry = THERMAL_RETRY
+                self.cpu_probe = None
+        else:
+            self.full_since = None
+        cap = min(self.cpu_cap, self.psu_cap)
+        return cap, 'temperatura' if cap < 8 else 'limit termiczny OK'
+
+    def status(self, now):
+        cpu_wait = (max(0, math.ceil(self.cpu_retry - (now - self.cpu_cool)))
+                    if self.cpu_cool is not None else int(self.cpu_retry))
+        psu_wait = (max(0, math.ceil(THERMAL_RETRY - (now - self.psu_cool)))
+                    if self.psu_cool is not None else int(THERMAL_RETRY))
+        return ('CPU retry=' + (f'{cpu_wait}s' if self.cpu_cap < 8 else '-') +
+                '; PSU retry=' + (f'{psu_wait}s' if self.psu_cap < 8 else '-'))
 
 
 def demand(external, current, gaming=False):
@@ -407,6 +472,42 @@ class Ramp:
         return current
 
 
+class HashStats:
+    """Mean of recent accepted-share local speed reports, not pool hashrate."""
+    REPORT = re.compile(r'\baccepted:\s*\d+/\d+.*?,\s*(\d+(?:\.\d+)?)\s*([kMG]?H/s)\s+yes!', re.I)
+    def __init__(self, started):
+        self.started = started
+        self.samples = deque(maxlen=256)
+        self.lock = threading.Lock()
+
+    def feed(self, line, now):
+        match = self.REPORT.search(line)
+        if match and now - self.started >= 10:
+            scale = {'h/s': 1e-6, 'kh/s': 1e-3, 'mh/s': 1, 'gh/s': 1000}
+            value = float(match[1]) * scale[match[2].lower()]
+            if math.isfinite(value) and value > 0:
+                with self.lock:
+                    self.samples.append((now, value))
+
+    def status(self, now):
+        with self.lock:
+            while self.samples and now - self.samples[0][0] > 120:
+                self.samples.popleft()
+            values = [value for _, value in self.samples]
+        if not values:
+            return 'hashrate=n/a'
+        return f'hashrate avg={sum(values)/len(values):.2f} MH/s (n={len(values)}, max 120s)'
+
+    def read(self, stream):
+        try:
+            with stream:
+                for line in stream:
+                    self.feed(line, time.monotonic())
+                    print(line.rstrip('\r\n'), flush=True)
+        except (OSError, ValueError):
+            log('odczyt wyjscia ccminer zakonczony')
+
+
 class Miner:
     def __init__(self, primary, cfg):
         self.cfg = cfg
@@ -416,10 +517,16 @@ class Miner:
         self.started = 0.0
         self.retry_at = 0.0
         self.failures = 0
+        self.starts = 0
+        self.stats = None
+        self.reader = None
+
+    def status(self, now):
+        rate = self.stats.status(now) if self.stats else 'hashrate=n/a'
+        return f'{rate}; restarty={max(0, self.starts - 1)}'
 
     def stop(self):
         p = self.child
-        self.child, self.count = None, 0
         if p is None:
             return
         if p.poll() is None:
@@ -431,6 +538,10 @@ class Miner:
                 p.wait(timeout=2)
         else:
             p.wait()
+        self.child, self.count, self.stats = None, 0, None
+        if self.reader:
+            self.reader.join(timeout=0.2)
+            self.reader = None
 
     def failed(self, now, message):
         self.failures = min(self.failures + 1, 6)
@@ -458,8 +569,16 @@ class Miner:
         cmd = ['taskset', '-c', cpus, self.cfg['miner'], '-a', 'verus', '-o', self.cfg['pool'],
                '-u', self.cfg['worker'], '-p', self.cfg['password'], '-t', str(count)]
         try:
-            self.child = subprocess.Popen(cmd, cwd=BASE)
-            self.count, self.started = count, now
+            env = dict(os.environ)
+            if not env.get('TERM'):
+                env['TERM'] = 'dumb'
+            self.child = subprocess.Popen(cmd, cwd=BASE, env=env, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True, errors='replace', bufsize=1)
+            self.count, self.started = count, time.monotonic()
+            self.starts += 1
+            self.stats = HashStats(self.started)
+            self.reader = threading.Thread(target=self.stats.read, args=(self.child.stdout,), daemon=True)
+            self.reader.start()
             return True
         except OSError as e:
             self.failed(now, f'Nie udalo sie uruchomic ccminer: {e}')
@@ -491,6 +610,7 @@ def run(cfg):
     previous = None
     smooth = None
     last_log = -1e9
+    invalid_since = None
     log(f'start; CPU={list(primary)}, uwzgledniane SMT={sorted(cpus)}')
     try:
         while not STOP:
@@ -505,12 +625,14 @@ def run(cfg):
                 if miner.set(cap, now):
                     ramp.changed(now)
                     previous, smooth = None, None
+                    invalid_since = None
                     log(f'{old}->{miner.count}; {reason}; {format_telemetry(telemetry)}')
             snap = snapshot(cpus, miner.child)
             ext = external_load(previous, snap) if previous is not None else None
             previous = snap
             gaming = workload.active(now, miner.child.pid if miner.child else None) if cap else False
             if ext is not None:
+                invalid_since = None
                 smooth = ext if smooth is None else 0.6 * smooth + 0.4 * ext
                 wanted = demand(smooth, miner.count, gaming)
                 # Sudden substantial external load also reduces the target.
@@ -520,13 +642,23 @@ def run(cfg):
                 if miner.set(chosen, now):
                     ramp.changed(now)
                     previous, smooth = None, None
+                    invalid_since = None
                     log(f'{old}->{miner.count}; obce CPU={ext:.2f}; gra/GPU={gaming}; {format_telemetry(telemetry)}')
             else:
                 # Do not keep ramp-up credit across unmeasurable intervals.
                 ramp.up_since = None
+                ramp.down_samples = 0
+                smooth = None
+                if invalid_since is None:
+                    invalid_since = now
+                if miner.count and now - invalid_since >= LOAD_FAULT:
+                    miner.set(0, now)
+                    ramp.changed(now)
+                    previous = None
+                    log('stop: brak wiarygodnego pomiaru obcego CPU')
             if now - last_log >= 20:
                 e = 'n/a' if ext is None else f'{ext:.2f}'
-                log(f'status: rdzenie={miner.count}/8; obce CPU={e}; gra/GPU={gaming}; {format_telemetry(telemetry)}; limit={cap}; {reason}')
+                log(f'status: rdzenie={miner.count}/8; obce CPU={e}; gra/GPU={gaming}; {format_telemetry(telemetry)}; limit={cap}; {reason}; {thermal.status(now)}; {miner.status(now)}')
                 last_log = now
             deadline = now + INTERVAL
             while not STOP and time.monotonic() < deadline:
@@ -559,16 +691,19 @@ def self_test():
     check(r.select(40, 8, 2, 8) == 8 and r.select(42, 8, 2, 8) == 2, 'load decrease')
     check(r.select(42, 8, 8, 2) == 2, 'immediate thermal cap')
     t = Thermal()
-    check(t.limit(0, 76, 50, 8)[0] == 6, 'CPU hot step')
-    check(t.limit(2, 76, 50, 6)[0] == 6, 'thermal dwell')
-    check(t.limit(10, 76, 50, 6)[0] == 4, 'thermal step 2')
-    check(t.limit(20, 76, 50, 4)[0] == 2, 'thermal step 3')
-    check(t.limit(22, 85, 50, 2)[0] == 0, 'CPU stop')
-    check(t.limit(24, 74, 50, 0)[0] == 0, 'latched')
-    check(t.limit(26, 72, 60, 0)[0] == 2, 'recovery')
-    check(t.limit(28, 72, 62, 2)[0] == 2, 'PSU cap')
-    check(t.limit(30, 72, 65, 2)[0] == 0, 'PSU stop')
-    check(t.limit(32, None, 55, 0)[0] == 0, 'missing sensor')
+    check(t.limit(0, 75.5, 50, 8)[0] == 8, 'log replay normal')
+    check(t.limit(2, 78, 50, 8)[0] == 6, 'CPU hot step')
+    check(t.limit(4, 78, 50, 6)[0] == 6, 'thermal dwell')
+    check(t.limit(12, 78, 50, 6)[0] == 4, 'thermal step 2')
+    check(t.limit(14, 82, 50, 4)[0] == 2, 'CPU hard cap')
+    check(t.limit(16, 85, 50, 2)[0] == 0, 'CPU stop')
+    check(t.limit(18, 74, 50, 0)[0] == 0, 'latched')
+    for now in range(20, 50, 2):
+        check(t.limit(now, 72, 60, 0)[0] == 0, 'fault dwell')
+    check(t.limit(50, 72, 60, 0)[0] == 2, 'recovery')
+    check(t.limit(52, 72, 62, 2)[0] == 2, 'PSU cap')
+    check(t.limit(54, 72, 65, 2)[0] == 0, 'PSU stop')
+    check(t.limit(56, None, 55, 0)[0] == 0, 'missing sensor')
     check(helper('pressure-vessel') and helper('steamwebhelper') and not helper('game.exe'), 'helper filter')
     log('SELF-TEST OK')
 

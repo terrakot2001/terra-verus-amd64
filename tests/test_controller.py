@@ -46,7 +46,9 @@ class Tests(unittest.TestCase):
         t = c.Thermal()
         self.assertEqual(t.limit(0, None, 50, 8)[0], 0)
         self.assertEqual(t.limit(1, 73, 50, 0)[0], 0)
-        self.assertEqual(t.limit(2, 72, 60, 0)[0], 2)
+        for now in range(2, 32, 2):
+            self.assertEqual(t.limit(now, 72, 60, 0)[0], 0)
+        self.assertEqual(t.limit(32, 72, 60, 0)[0], 2)
 
     def test_config(self):
         with tempfile.TemporaryDirectory() as d:
@@ -146,6 +148,62 @@ def launch(n):
             i.restore(snap)
             self.assertEqual(p.read_bytes(), b'original')
             self.assertFalse(q.exists())
+
+
+    def test_replay(self):
+        t = c.Thermal()
+        for now, cpu in [(0, 75), (4, 72.4), (32, 71.8), (36, 75.1),
+                         (52, 72.1), (64, 72.5), (72, 74.6), (76, 75.5)]:
+            self.assertEqual(t.limit(now, cpu, 32, 8)[0], 8)
+
+    def test_thermal_backoff(self):
+        t = c.Thermal()
+        self.assertEqual(t.limit(0, 78, 32, 8)[0], 6)
+        for now in range(2, 122, 2):
+            self.assertEqual(t.limit(now, 71, 32, 6)[0], 6)
+        self.assertEqual(t.limit(122, 71, 32, 6)[0], 8)
+        self.assertEqual(t.limit(124, 78, 32, 8)[0], 6)
+        self.assertEqual(t.cpu_retry, 240)
+        for now in range(126, 366, 2):
+            self.assertEqual(t.limit(now, 71, 32, 6)[0], 6)
+        self.assertEqual(t.limit(366, 71, 32, 6)[0], 8)
+        self.assertEqual(t.limit(368, 82, 32, 8)[0], 2)
+        self.assertEqual(t.cpu_retry, 480)
+
+    def test_cool_interruption(self):
+        t = c.Thermal()
+        self.assertEqual(t.limit(0, 78, 32, 8)[0], 6)
+        for now in range(2, 120, 2):
+            self.assertEqual(t.limit(now, 71, 32, 6)[0], 6)
+        self.assertEqual(t.limit(120, 72.1, 32, 6)[0], 6)
+        self.assertEqual(t.limit(122, 71, 32, 6)[0], 6)
+        self.assertEqual(t.limit(242, 71, 32, 6)[0], 6)  # missing samples
+        for now in range(244, 362, 2):
+            self.assertEqual(t.limit(now, 71, 32, 6)[0], 6)
+        self.assertEqual(t.limit(362, 71, 32, 6)[0], 8)
+
+    def test_psu_hard_and_recovery(self):
+        t = c.Thermal()
+        self.assertEqual(t.limit(0, 65, 62, 8)[0], 2)
+        for now in range(2, 122, 2):
+            self.assertEqual(t.limit(now, 65, 59, 2)[0], 2)
+        self.assertEqual(t.limit(122, 65, 59, 2)[0], 4)
+        self.assertEqual(t.limit(124, 65, 65, 4)[0], 0)
+        self.assertEqual(t.limit(126, 65, 60, 0)[0], 0)
+
+    def test_bad_telemetry(self):
+        for bad in (None, float('nan'), float('inf'), -1, 0, True):
+            self.assertEqual(c.Thermal().limit(0, bad, 32, 8)[0], 0)
+
+    def test_hashstats(self):
+        h = c.HashStats(0)
+        h.feed('accepted: 1/1 (diff 1), 4.82 MH/s yes!', 2)
+        self.assertEqual(h.status(2), 'hashrate=n/a')
+        h.feed('accepted: 2/2 (diff 1), 19440 kH/s yes!', 10)
+        h.feed('accepted: 3/3 (diff 1), 19.40 MH/s yes!', 20)
+        h.feed('rejected: 3/4 (diff 1), 99 MH/s no!', 22)
+        self.assertIn('19.42 MH/s', h.status(22))
+        self.assertEqual(h.status(141), 'hashrate=n/a')
 
 
 if __name__ == '__main__':
