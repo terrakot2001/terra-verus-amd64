@@ -1,0 +1,7 @@
+{
+  "miner": "ccminer",
+  "pool": "stratum+tcp://verus.farm:9999",
+  "worker": "YOUR_WALLET.worker",
+  "password": "x",
+  "cpus": "auto"
+}

@@ -1,0 +1,17 @@
+[Unit]
+Description=Terra Verus AMD64 adaptive CPU miner controller
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/terra-verus-amd64/controller.py
+Nice=19
+CPUWeight=idle
+CPUSchedulingPolicy=idle
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

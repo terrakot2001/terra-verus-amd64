@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""Terra Verus AMD64 v0.8.2 — user service, Ryzen 5950X."""
+import argparse
+import json
+import math
+import os
+import re
+import signal
+import shutil
+from urllib.parse import urlsplit
+import subprocess
+import time
+from pathlib import Path
+
+VERSION = '0.8.2'
+BASE = Path(__file__).resolve().parent
+CONFIG = Path(os.environ.get('TERRA_CONFIG', str(BASE / 'config.json')))
+
+
+def load_config(path=CONFIG):
+    cfg = json.loads(path.read_text())
+    if not isinstance(cfg, dict):
+        raise ValueError('Configuration must be a JSON object')
+    for key in ('miner', 'pool', 'worker'):
+        if not isinstance(cfg.get(key), str) or not cfg[key].strip() or any(c.isspace() for c in cfg[key]):
+            raise ValueError(f'Invalid or missing {key}')
+    pool = urlsplit(cfg['pool'])
+    if pool.scheme not in ('stratum+tcp', 'stratum+ssl', 'stratum+tls') or not pool.hostname or not pool.port or pool.username or pool.password or pool.path or pool.query or pool.fragment:
+        raise ValueError('Expected stratum URL with host and port')
+    if cfg['worker'] == 'YOUR_WALLET.worker':
+        raise ValueError('Set your own wallet/worker before starting')
+    cfg.setdefault('password', 'x')
+    if not isinstance(cfg['password'], str) or '\x00' in cfg['password']:
+        raise ValueError('Invalid password')
+    cpus = cfg.get('cpus', 'auto')
+    if cpus != 'auto' and (not isinstance(cpus, list) or len(cpus) != 8 or any(type(c) is not int or c < 0 for c in cpus) or len(set(cpus)) != 8):
+        raise ValueError('cpus must be auto or eight distinct logical CPU IDs')
+    cfg['cpus'] = cpus
+    cfg['miner'] = str((BASE / cfg['miner']).resolve())
+    return cfg
+
+
+LEVELS = (0, 2, 4, 6, 8)
+INTERVAL = 2.0
+RAMP = 10.0
+STOP = False
+HZ = os.sysconf('SC_CLK_TCK')
+
+
+def log(msg):
+    print(f'[Terra v{VERSION}] {msg}', flush=True)
+
+
+def shutdown(*_):
+    global STOP
+    STOP = True
+
+
+def cpulist(s):
+    out = set()
+    for item in s.strip().split(','):
+        a, sep, b = item.partition('-')
+        out.update(range(int(a), int(b) + 1) if sep else [int(a)])
+    return out
+
+
+def topology(selected='auto', root=Path('/sys/devices/system/cpu'), allowed=None):
+    """Use a single L3 domain, one logical CPU per physical core."""
+    allowed = set(os.sched_getaffinity(0) if allowed is None else allowed)
+    groups = {}
+    for cpu in sorted(allowed):
+        base = root / f'cpu{cpu}'
+        siblings = cpulist((base / 'topology/thread_siblings_list').read_text())
+        for cache in (base / 'cache').glob('index*'):
+            if (cache / 'level').read_text().strip() == '3':
+                domain = frozenset(cpulist((cache / 'shared_cpu_list').read_text()))
+                groups.setdefault(domain, {})[frozenset(siblings)] = min(siblings & allowed)
+                break
+        else:
+            raise RuntimeError(f'No L3 cache topology for CPU {cpu}')
+    if selected == 'auto':
+        domains = sorted(groups, key=min)
+        if len(domains) != 2 or any(len(groups[d]) != 8 for d in domains):
+            raise RuntimeError('Auto requires two L3 groups of eight physical cores; set cpus explicitly')
+        chosen = domains[1]
+        primary = tuple(sorted(groups[chosen].values()))
+    else:
+        primary = tuple(selected)
+        if not set(primary) <= allowed:
+            raise RuntimeError('Selected CPUs are outside service affinity')
+        matches = [d for d in groups if set(primary) <= d]
+        if len(matches) != 1:
+            raise RuntimeError('Selected CPUs must share one L3 cache')
+        chosen = matches[0]
+    cores = [s for s in groups[chosen] if s.intersection(primary)]
+    if len(cores) != 8 or any(len(s.intersection(primary)) != 1 for s in cores):
+        raise RuntimeError('Select one thread from each of eight physical cores')
+    return primary, set().union(*cores)
+
+
+def sensor_value(readings):
+    if not isinstance(readings, dict):
+        return None
+    values = [float(v) for k, v in readings.items()
+              if re.fullmatch(r'temp\d+_input', k) and type(v) in (int, float)
+              and math.isfinite(v) and 0 < v < 150]
+    return max(values, default=None)
+
+
+def metric_value(readings, pattern):
+    if not isinstance(readings, dict):
+        return None
+    vals = [float(v) for k, v in readings.items()
+            if re.fullmatch(pattern, k) and type(v) in (float, int)
+            and math.isfinite(v) and v >= 0]
+    return max(vals, default=None)
+
+
+def parse_telemetry(data):
+    metrics = {k: [] for k in ('cpu', 'vrm', 'case', 'watts', 'rpm')}
+    if not isinstance(data, dict):
+        raise ValueError('Invalid sensors response')
+    for chip, values in data.items():
+        if not isinstance(values, dict):
+            continue
+        for label, readings in values.items():
+            name = label.strip().casefold()
+            key = None
+            if chip.startswith('k10temp-') and name == 'tctl':
+                key, value = 'cpu', sensor_value(readings)
+            elif chip.startswith('corsairpsu-'):
+                if name in ('vrm temp', 'vrm temperature'):
+                    key, value = 'vrm', sensor_value(readings)
+                elif name in ('case temp', 'case temperature'):
+                    key, value = 'case', sensor_value(readings)
+                elif name == 'power total':
+                    key, value = 'watts', metric_value(readings, r'power\d+_input')
+                elif name == 'psu fan':
+                    key, value = 'rpm', metric_value(readings, r'fan\d+_input')
+            if key and value is not None:
+                metrics[key].append(value)
+    # Temperature uses the hottest matching reading. Optional watt/fan
+    # readings are unavailable if more than one device reports them.
+    return {k: (None if k in ('watts', 'rpm') and len(v) != 1
+                else max(v, default=None)) for k, v in metrics.items()}
+
+
+def parse_temperatures(data):
+    m = parse_telemetry(data)
+    return m['cpu'], m['vrm']
+
+
+def read_telemetry():
+    try:
+        return parse_telemetry(json.loads(subprocess.check_output(
+            ['sensors', '-j'], text=True, timeout=1.5, stderr=subprocess.DEVNULL)))
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        return parse_telemetry({})
+
+
+def temperatures():
+    m = read_telemetry()
+    return m['cpu'], m['vrm']
+
+
+def format_telemetry(m):
+    def fmt(key, unit, decimals):
+        v = m.get(key)
+        return 'n/a' if v is None else f'{v:.{decimals}f} {unit}'
+    return ('CPU Tctl=' + fmt('cpu', '°C', 1) +
+            ' | PSU VRM=' + fmt('vrm', '°C', 1) +
+            ' | PSU case=' + fmt('case', '°C', 1) +
+            ' | PSU DC=' + fmt('watts', 'W', 0) +
+            ' | PSU fan=' + fmt('rpm', 'RPM', 0))
+
+
+def cpu_snapshot(cpus):
+    result = {}
+    with open('/proc/stat') as f:
+        for line in f:
+            fields = line.split()
+            if not fields or not re.fullmatch(r'cpu\d+', fields[0]):
+                continue
+            cpu = int(fields[0][3:])
+            if cpu not in cpus:
+                continue
+            t = [int(x) for x in fields[1:9]]  # no double counting guest
+            if len(t) != 8:
+                raise RuntimeError('Incomplete /proc/stat')
+            result[cpu] = (sum(t), sum(t) - t[3] - t[4])
+    if set(result) != cpus:
+        raise RuntimeError('CPU topology changed or CPU went offline')
+    return result
+
+
+def proc_stat(pid):
+    # /proc/PID/stat aggregates CPU time across the thread group.
+    try:
+        s = Path(f'/proc/{pid}/stat').read_text()
+        end = s.rfind(')')
+        a = s[end + 2:].split()  # starts at field 3 (state)
+        return (int(a[19]), int(a[11]) + int(a[12]), s[s.find('(')+1:end])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def snapshot(cpus, child):
+    p = proc_stat(child.pid) if child is not None and child.poll() is None else None
+    identity = (child.pid, p[0]) if p else None
+    if child is not None and child.poll() is None and p is None:
+        return None
+    return (cpu_snapshot(cpus), identity, p[1] if p else 0)
+
+
+def external_load(before, after):
+    if before is None or after is None:
+        return None
+    old, oldid, oldticks = before
+    new, newid, newticks = after
+    if oldid != newid or old.keys() != new.keys():
+        return None  # restart: discard mixed sample
+    totals = [new[c][0] - old[c][0] for c in new]
+    busy = [new[c][1] - old[c][1] for c in new]
+    if min(totals, default=0) <= 0 or min(busy, default=0) < 0 or newticks < oldticks:
+        return None
+    mean_ticks = sum(totals) / len(totals)
+    miner_ticks = newticks - oldticks if newid is not None else 0
+    # ccminer is pinned to selected CPUs, including all its threads.
+    return max(0.0, (sum(busy) - miner_ticks) / mean_ticks)
+
+
+HELPERS = ('pressure-vessel', 'steamwebhelper', 'steam-runtime', 'steamservice',
+           'wineserver', 'wineboot', 'winecfg', 'winedevice', 'services.exe',
+           'explorer.exe', 'rpcss.exe', 'plugplay.exe', 'steam.exe', 'steam',
+           'proton', 'reaper', 'bwrap', 'gamescope', 'gameoverlayui', 'python', 'python3', 'pv-bwrap',
+           'sh', 'bash', 'dash', 'kwin', 'plasmashell', 'xorg', 'xwayland',
+           'firefox', 'chrome', 'chromium', 'brave', 'electron', 'discord',
+           'obs', 'nvidia-smi', 'ccminer', 'controller.py')
+
+
+def helper(name):
+    name = Path(name).name.casefold()
+    return any(name == h or name.startswith(h + '-') or name.startswith(h + '.')
+               or (len(name) == 15 and h.startswith(name)) for h in HELPERS)
+
+
+class Workload:
+    """Active Steam/Wine applications + optional NVIDIA graphics activity.
+    Never treats a running Steam wrapper alone as a game. Unidentified games
+    are still protected by the external CCD load policy and OS idle scheduling.
+    """
+    def __init__(self):
+        self.previous = {}
+        self.last = 0.0
+        self.active_until = 0.0
+        self.gpu_pids = set()
+        self.gpu_check = 0.0
+
+    def gpu(self, now):
+        if now < self.gpu_check:
+            return self.gpu_pids
+        self.gpu_check = now + 10
+        self.gpu_pids = set()
+        try:
+            out = subprocess.check_output(['nvidia-smi', 'pmon', '-s', 'u', '-c', '1'],
+                                          text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+            for line in out.splitlines():
+                f = line.split()
+                if len(f) < 5 or f[0].startswith('#') or not f[1].isdigit():
+                    continue
+                if 'G' in f[2] and any(x.isdigit() and int(x) >= 5 for x in f[3:5]):
+                    self.gpu_pids.add(int(f[1]))
+        except (OSError, subprocess.SubprocessError):
+            pass  # GPU probe is advisory only
+        return self.gpu_pids
+
+    def active(self, now, miner_pid):
+        dt = now - self.last
+        gpu = self.gpu(now)
+        fresh = {}
+        try:
+            entries = list(Path('/proc').iterdir())
+        except OSError:
+            return now < self.active_until
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in (os.getpid(), miner_pid):
+                continue
+            try:
+                if entry.stat().st_uid != os.getuid():
+                    continue
+            except OSError:
+                continue
+            stat = proc_stat(pid)
+            if not stat:
+                continue
+            born, ticks, comm = stat
+            key = (pid, born)
+            fresh[key] = ticks
+            old = self.previous.get(key)
+            cpu_active = old is not None and dt > 0 and ticks - old >= 0.12 * HZ * dt
+            if not cpu_active and pid not in gpu:
+                continue
+            try:
+                argv0 = (entry / 'cmdline').read_bytes().split(b'\0', 1)[0].decode(errors='replace')
+                if helper(comm) or helper(argv0) or not argv0:
+                    continue
+                env = (entry / 'environ').read_bytes().split(b'\0')
+                steam = any(re.fullmatch(rb'(SteamAppId|SteamGameId|STEAM_COMPAT_APP_ID)=[1-9]\d*', e)
+                            for e in env)
+                wine = comm.casefold().endswith('.exe') or argv0.casefold().endswith('.exe')
+                if steam or wine or pid in gpu:
+                    self.active_until = now + 15
+            except (OSError, ValueError):
+                continue
+        self.previous, self.last = fresh, now
+        return now < self.active_until
+
+
+class Thermal:
+    def __init__(self):
+        self.cpu_cap = 8
+        self.psu_cap = 8
+        self.last_cpu = -1e9
+        self.last_psu = -1e9
+        self.latched = False
+        self.sensor_fault = False
+
+    def limit(self, now, cpu, psu, current):
+        if cpu is None or psu is None:
+            self.sensor_fault = True
+            return 0, 'brak odczytu czujnika'
+        if self.sensor_fault:
+            if cpu > 72 or psu > 60:
+                return 0, 'oczekiwanie na schlodzenie po utracie czujnika'
+            self.sensor_fault = False
+            self.cpu_cap = self.psu_cap = 2
+            self.last_cpu = self.last_psu = now
+        if cpu >= 85 or psu >= 65:
+            self.latched = True
+        if self.latched:
+            if cpu > 72 or psu > 60:
+                return 0, 'blokada termiczna'
+            self.latched = False
+            self.cpu_cap = self.psu_cap = 2
+            self.last_cpu = self.last_psu = now
+        if cpu >= 82:
+            self.cpu_cap, self.last_cpu = 2, now
+        elif cpu >= 75 and now - self.last_cpu >= RAMP:
+            self.cpu_cap = max(2, min(self.cpu_cap, max(2, current)) - 2)
+            self.last_cpu = now
+        elif cpu <= 72 and self.cpu_cap < 8 and now - self.last_cpu >= RAMP:
+            self.cpu_cap = min(8, self.cpu_cap + 2)
+            self.last_cpu = now
+        if psu >= 62:
+            self.psu_cap, self.last_psu = 2, now
+        elif psu <= 60 and self.psu_cap < 8 and now - self.last_psu >= RAMP:
+            self.psu_cap = min(8, self.psu_cap + 2)
+            self.last_psu = now
+        return min(self.cpu_cap, self.psu_cap), 'temperatura'
+
+
+def demand(external, current, gaming=False):
+    # Hysteresis: don't reduce for minor background traffic. Both SMT
+    # threads contribute, conservatively treating two busy siblings as 2.
+    reserve = 0.25 if gaming else 0.0
+    load = external + reserve
+    # For upwards transitions, require more free CPU than for holding.
+    for level in reversed(LEVELS[1:]):
+        threshold = 8 - level + (1.25 if level <= current else 0.75)
+        if load <= threshold:
+            return level
+    return 0
+
+
+class Ramp:
+    def __init__(self):
+        self.up_since = None
+        self.down_samples = 0
+        self.last_change = -1e9
+
+    def changed(self, now):
+        self.last_change = now
+        self.up_since = None
+        self.down_samples = 0
+
+    def select(self, now, current, wanted, cap):
+        if cap < current:
+            return cap  # safety overrides all dwell times
+        wanted = min(wanted, cap)
+        if wanted < current:
+            self.up_since = None
+            self.down_samples += 1
+            return wanted if self.down_samples >= 2 else current
+        self.down_samples = 0
+        if wanted > current:
+            if current == 0:
+                return min(2, wanted)
+            if self.up_since is None:
+                self.up_since = now
+            if now - self.up_since >= RAMP and now - self.last_change >= RAMP:
+                return min(current + 2, wanted)
+        else:
+            self.up_since = None
+        return current
+
+
+class Miner:
+    def __init__(self, primary, cfg):
+        self.cfg = cfg
+        self.primary = primary
+        self.child = None
+        self.count = 0
+        self.started = 0.0
+        self.retry_at = 0.0
+        self.failures = 0
+
+    def stop(self):
+        p = self.child
+        self.child, self.count = None, 0
+        if p is None:
+            return
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=2)
+        else:
+            p.wait()
+
+    def failed(self, now, message):
+        self.failures = min(self.failures + 1, 6)
+        delay = min(120, 10 * 2 ** (self.failures - 1))
+        self.retry_at = now + delay
+        log(f'{message}; retry za {delay}s')
+
+    def poll(self, now):
+        if self.child is not None and self.child.poll() is not None:
+            rc = self.child.returncode
+            self.stop()
+            self.failed(now, f'ccminer zakonczyl sie: {rc}')
+        elif self.child is not None and now - self.started >= 120:
+            self.failures = 0
+
+    def set(self, count, now):
+        if count == self.count:
+            return False
+        if count and now < self.retry_at:
+            return False
+        self.stop()
+        if not count or STOP:
+            return True
+        cpus = ','.join(map(str, self.primary[:count]))
+        cmd = ['taskset', '-c', cpus, self.cfg['miner'], '-a', 'verus', '-o', self.cfg['pool'],
+               '-u', self.cfg['worker'], '-p', self.cfg['password'], '-t', str(count)]
+        try:
+            self.child = subprocess.Popen(cmd, cwd=BASE)
+            self.count, self.started = count, now
+            return True
+        except OSError as e:
+            self.failed(now, f'Nie udalo sie uruchomic ccminer: {e}')
+            return True
+
+
+def preflight(cfg):
+    primary, cpus = topology(cfg['cpus'])
+    miner_path = Path(cfg['miner'])
+    if not miner_path.is_file() or not os.access(miner_path, os.X_OK):
+        raise RuntimeError(f'Brak wykonywalnego minera: {miner_path}')
+    for command in ('taskset', 'sensors'):
+        if not shutil.which(command):
+            raise RuntimeError(f'Brak polecenia {command}')
+    cpu_snapshot(cpus)
+    telemetry = read_telemetry()
+    cpu, psu = telemetry['cpu'], telemetry['vrm']
+    if cpu is None or psu is None:
+        raise RuntimeError(f'Brak czujnika CPU/PSU: CPU={cpu}, VRM={psu}')
+    log(f'CHECK OK: CPU={list(primary)}; SMT={sorted(cpus)}; {format_telemetry(telemetry)}')
+    return primary, cpus
+
+
+def run(cfg):
+    primary, cpus = preflight(cfg)
+    miner, thermal, ramp, workload = Miner(primary, cfg), Thermal(), Ramp(), Workload()
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    previous = None
+    smooth = None
+    last_log = -1e9
+    log(f'start; CPU={list(primary)}, uwzgledniane SMT={sorted(cpus)}')
+    try:
+        while not STOP:
+            now = time.monotonic()
+            miner.poll(now)
+            telemetry = read_telemetry()
+            cpu, psu = telemetry['cpu'], telemetry['vrm']
+            cap, reason = thermal.limit(now, cpu, psu, miner.count)
+            # Apply critical thermal changes BEFORE optional GPU/process scanning.
+            if cap < miner.count:
+                old = miner.count
+                if miner.set(cap, now):
+                    ramp.changed(now)
+                    previous, smooth = None, None
+                    log(f'{old}->{miner.count}; {reason}; {format_telemetry(telemetry)}')
+            snap = snapshot(cpus, miner.child)
+            ext = external_load(previous, snap) if previous is not None else None
+            previous = snap
+            gaming = workload.active(now, miner.child.pid if miner.child else None) if cap else False
+            if ext is not None:
+                smooth = ext if smooth is None else 0.6 * smooth + 0.4 * ext
+                wanted = demand(smooth, miner.count, gaming)
+                # Sudden substantial external load also reduces the target.
+                wanted = min(wanted, demand(ext, miner.count, gaming))
+                chosen = ramp.select(now, miner.count, wanted, cap)
+                old = miner.count
+                if miner.set(chosen, now):
+                    ramp.changed(now)
+                    previous, smooth = None, None
+                    log(f'{old}->{miner.count}; obce CPU={ext:.2f}; gra/GPU={gaming}; {format_telemetry(telemetry)}')
+            else:
+                # Do not keep ramp-up credit across unmeasurable intervals.
+                ramp.up_since = None
+            if now - last_log >= 20:
+                e = 'n/a' if ext is None else f'{ext:.2f}'
+                log(f'status: rdzenie={miner.count}/8; obce CPU={e}; gra/GPU={gaming}; {format_telemetry(telemetry)}; limit={cap}; {reason}')
+                last_log = now
+            deadline = now + INTERVAL
+            while not STOP and time.monotonic() < deadline:
+                time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+    finally:
+        miner.stop()
+        log('stop')
+
+
+def self_test():
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+    # A fully loaded miner on 8 logical CPUs must not limit itself.
+    old = {i: (100, 10) for i in range(16)}
+    new = {i: (200, 110 if i < 8 else 10) for i in range(16)}
+    check(external_load((old, (42, 1), 100), (new, (42, 1), 900)) == 0, 'self load')
+    new[8] = (200, 110)
+    check(external_load((old, (42, 1), 100), (new, (42, 1), 900)) == 1, 'external load')
+    check(external_load((old, (42, 1), 100), (new, (43, 2), 900)) is None, 'PID changed')
+    check(demand(0.3, 6, True) == 8, 'gaming maximum')
+    check(demand(0, 8) == 8 and demand(8, 8) == 0, 'load extremes')
+    check(demand(0.8, 8) == 8 and demand(0.8, 6) == 6, 'load hysteresis')
+    r = Ramp(); current = 0
+    current = r.select(0, current, 8, 8); check(current == 2, 'start at 2'); r.changed(0)
+    for start, expected in [(2, 4), (14, 6), (26, 8)]:
+        check(r.select(start, current, 8, 8) == current, 'no instant increase')
+        current = r.select(start + 10, current, 8, 8)
+        check(current == expected, 'ramp'); r.changed(start + 10)
+    check(r.select(40, 8, 2, 8) == 8 and r.select(42, 8, 2, 8) == 2, 'load decrease')
+    check(r.select(42, 8, 8, 2) == 2, 'immediate thermal cap')
+    t = Thermal()
+    check(t.limit(0, 76, 50, 8)[0] == 6, 'CPU hot step')
+    check(t.limit(2, 76, 50, 6)[0] == 6, 'thermal dwell')
+    check(t.limit(10, 76, 50, 6)[0] == 4, 'thermal step 2')
+    check(t.limit(20, 76, 50, 4)[0] == 2, 'thermal step 3')
+    check(t.limit(22, 85, 50, 2)[0] == 0, 'CPU stop')
+    check(t.limit(24, 74, 50, 0)[0] == 0, 'latched')
+    check(t.limit(26, 72, 60, 0)[0] == 2, 'recovery')
+    check(t.limit(28, 72, 62, 2)[0] == 2, 'PSU cap')
+    check(t.limit(30, 72, 65, 2)[0] == 0, 'PSU stop')
+    check(t.limit(32, None, 55, 0)[0] == 0, 'missing sensor')
+    check(helper('pressure-vessel') and helper('steamwebhelper') and not helper('game.exe'), 'helper filter')
+    log('SELF-TEST OK')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--status', action='store_true', help='Read CPU/PSU telemetry without mining')
+    parser.add_argument('--check', action='store_true', help='Check hardware without starting miner')
+    parser.add_argument('--self-test', action='store_true', help='Run deterministic tests')
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+    elif args.status:
+        m = read_telemetry()
+        print(format_telemetry(m))
+        raise SystemExit(0 if m['cpu'] is not None and m['vrm'] is not None else 1)
+    elif args.check:
+        preflight(load_config())
+    else:
+        run(load_config())
