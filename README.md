@@ -60,7 +60,7 @@ The separately migrated `install-hx1000i-fan.sh` is an optional **root** install
 ```sh
 python3 controller.py --self-test
 python3 -m unittest discover -s tests -v
-bash -n install.sh setup-miner.sh install-hx1000i-fan.sh
+for f in install.sh setup-miner.sh install-hx1000i-fan.sh; do bash -n "$f" || exit 1; done
 ```
 
 Tests use synthetic data, not live mining. Physical Ryzen 5950X/HX1000i validation and accepted-share verification remain necessary. Startup checks do not verify pool connectivity. Source-only; no third-party binaries bundled. No license grant selected yet.
